@@ -74,6 +74,26 @@ class Lights(unittest.TestCase):
         self.assertFalse(player_lights.acknowledged(b"\x30" + bytes(12) + b"\x80\x30"))
 
 
+class Tracking(unittest.TestCase):
+    def test_resends_only_after_changes(self):
+        t = player_lights.Tracker()
+        one = {"a": ("/dev/hidraw4", 1)}
+        self.assertEqual(t.due(0, one, {"js0"}), {})      # still settling
+        self.assertEqual(t.due(3, one, {"js0"}), one)
+        self.assertEqual(t.due(5, one, {"js0"}), one)     # not acknowledged: retry
+        t.done["a"] = 1
+        self.assertEqual(t.due(7, one, {"js0"}), {})
+        self.assertEqual(t.due(9, one, {"js0", "js1"}), {})   # another controller joins
+        self.assertEqual(t.due(11, one, {"js0", "js1", "js2"}), {})  # and its virtual pad
+        self.assertEqual(t.due(13, one, {"js0", "js1", "js2"}), {})
+        self.assertEqual(t.due(14, one, {"js0", "js1", "js2"}), one)
+        t.done["a"] = 1
+        self.assertEqual(t.due(20, {"a": ("/dev/hidraw4", 3)}, {"js0", "js1", "js2"}),
+                         {"a": ("/dev/hidraw4", 3)})      # player number changed
+        self.assertEqual(t.due(22, one, {"js0"}), {})     # a controller leaves
+        self.assertEqual(t.due(25, one, {"js0"}), one)
+
+
 class Decode(unittest.TestCase):
     IDLE = bytes.fromhex("30866000800001187f01187f")
 

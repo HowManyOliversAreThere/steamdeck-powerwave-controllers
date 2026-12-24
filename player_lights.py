@@ -2,7 +2,8 @@
 """Re-send player lights to Switch Pro-style Bluetooth controllers.
 
 The kernel sets the lights as a controller connects, but Powerwave controllers
-don't act on it and keep flashing. This repeats the same pattern shortly after.
+don't act on it and keep flashing. They also go back to flashing when another
+controller joins. This sends the pattern again shortly after any such change.
 """
 import glob
 import os
@@ -10,7 +11,7 @@ import select
 import time
 
 HID_ID = "0005:0000057E:00002009"
-SETTLE = 3     # seconds to let a new connection finish starting up
+SETTLE = 3     # seconds to wait after any controller joins or leaves
 INTERVAL = 2   # seconds between checks
 NEUTRAL_RUMBLE = bytes.fromhex("0001404000014040")
 SET_LIGHTS = 0x30
@@ -60,22 +61,39 @@ def set_lights(node, pattern):
     return False
 
 
+def joysticks(sysfs="/sys"):
+    """Return every connected joystick, including Steam's virtual ones."""
+    # The real path has a unique input number; js numbers get reused.
+    return {os.path.realpath(p) for p in glob.glob(sysfs + "/class/input/js*")}
+
+
+class Tracker:
+    """Works out which controllers need their lights sent."""
+
+    def __init__(self):
+        self.connected, self.changed, self.done = None, 0, {}
+
+    def due(self, now, current, others):
+        connected = set(current) | others
+        if connected != self.connected:
+            self.connected, self.changed, self.done = connected, now, {}
+        if now - self.changed < SETTLE:
+            return {}
+        return {d: v for d, v in current.items() if self.done.get(d) != v[1]}
+
+
 def main():
-    first_seen, done = {}, {}
+    tracker = Tracker()
     while True:
-        now, current = time.monotonic(), controllers()
-        first_seen = {d: first_seen.get(d, now) for d in current}
-        done = {d: p for d, p in done.items() if d in current}
-        for device, (node, pattern) in current.items():
-            if done.get(device) == pattern or now - first_seen[device] < SETTLE:
-                continue
+        due = tracker.due(time.monotonic(), controllers(), joysticks())
+        for device, (node, pattern) in due.items():
             try:
                 ok = set_lights(node, pattern)
             except OSError as e:
                 print(f"{device}: {e}", flush=True)
                 continue
             if ok:
-                done[device] = pattern
+                tracker.done[device] = pattern
             print(f"{device}: lights {pattern:04b} {'set' if ok else 'not acknowledged'}", flush=True)
         time.sleep(INTERVAL)
 
