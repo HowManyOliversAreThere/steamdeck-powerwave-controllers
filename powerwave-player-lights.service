@@ -1,0 +1,10 @@
+[Unit]
+Description=Set player lights on Powerwave Switch controllers
+
+[Service]
+ExecStart=/usr/bin/python3 -I %h/.local/share/powerwave-controllers/player_lights.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
