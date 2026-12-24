@@ -1,7 +1,11 @@
+import contextlib
+import io
 import os
+import socket
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import controller_test
@@ -70,28 +74,51 @@ class Lights(unittest.TestCase):
 
     def test_packet_and_reply(self):
         self.assertEqual(player_lights.packet(17, 3).hex(), "0101" "0001404000014040" "3003")
-        self.assertTrue(player_lights.acknowledged(b"\x21" + bytes(12) + b"\x80\x30"))
-        self.assertFalse(player_lights.acknowledged(b"\x30" + bytes(12) + b"\x80\x30"))
+        self.assertEqual(player_lights.replied_to(b"\x21" + bytes(12) + b"\x80\x30"), 0x30)
+        self.assertIsNone(player_lights.replied_to(b"\x30" + bytes(12) + b"\x80\x30"))
 
 
-class Tracking(unittest.TestCase):
-    def test_resends_only_after_changes(self):
-        t = player_lights.Tracker()
-        one = {"a": ("/dev/hidraw4", 1)}
-        self.assertEqual(t.due(0, one, {"js0"}), {})      # still settling
-        self.assertEqual(t.due(3, one, {"js0"}), one)
-        self.assertEqual(t.due(5, one, {"js0"}), one)     # not acknowledged: retry
-        t.done["a"] = 1
-        self.assertEqual(t.due(7, one, {"js0"}), {})
-        self.assertEqual(t.due(9, one, {"js0", "js1"}), {})   # another controller joins
-        self.assertEqual(t.due(11, one, {"js0", "js1", "js2"}), {})  # and its virtual pad
-        self.assertEqual(t.due(13, one, {"js0", "js1", "js2"}), {})
-        self.assertEqual(t.due(14, one, {"js0", "js1", "js2"}), one)
-        t.done["a"] = 1
-        self.assertEqual(t.due(20, {"a": ("/dev/hidraw4", 3)}, {"js0", "js1", "js2"}),
-                         {"a": ("/dev/hidraw4", 3)})      # player number changed
-        self.assertEqual(t.due(22, one, {"js0"}), {})     # a controller leaves
-        self.assertEqual(t.due(25, one, {"js0"}), one)
+class Resending(unittest.TestCase):
+    def setUp(self):
+        ours, self.pad = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.pad.setblocking(False)
+        with mock.patch("os.open", return_value=ours.detach()):
+            self.c = player_lights.Controller("pad", "/dev/hidraw4", 1, 0)
+        os.set_blocking(self.c.fd, False)
+
+    def tearDown(self):
+        self.c.close()
+        self.pad.close()
+
+    def step(self, now, *replies):
+        """Deliver replies, run one step, and return how many times lights were sent."""
+        for command in replies:
+            self.pad.send(b"\x21" + bytes(12) + b"\x80" + bytes([command]))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.c.step(now)
+        sent = 0
+        while True:
+            try:
+                self.assertEqual(self.pad.recv(64)[10:], b"\x30\x01")
+                sent += 1
+            except BlockingIOError:
+                return sent
+
+    def test_sends_once_then_stays_quiet(self):
+        self.assertEqual([self.step(0.5), self.step(1), self.step(1.25, 0x30)], [0, 1, 0])
+        self.assertEqual([self.step(t) for t in (3, 10, 100)], [0, 0, 0])
+
+    def test_resends_after_other_commands_stop(self):
+        self.step(1)
+        self.step(1.25, 0x30)
+        self.assertEqual(self.step(20, 0x38), 0)
+        self.assertEqual(self.step(20.75, 0x30), 0)  # still busy, so wait longer
+        self.assertEqual(self.step(21.25), 0)
+        self.assertEqual(self.step(21.75), 1)
+        self.assertEqual([self.step(22, 0x30), self.step(30)], [0, 0])
+
+    def test_retries_without_a_reply(self):
+        self.assertEqual([self.step(1), self.step(1.5), self.step(2)], [1, 0, 1])
 
 
 class Decode(unittest.TestCase):

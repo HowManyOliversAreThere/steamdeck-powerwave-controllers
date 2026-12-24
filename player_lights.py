@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""Re-send player lights to Switch Pro-style Bluetooth controllers.
+"""Keep player lights right on Switch Pro-style Bluetooth controllers.
 
-The kernel sets the lights as a controller connects, but Powerwave controllers
-don't act on it and keep flashing. They also go back to flashing when another
-controller joins. This sends the pattern again shortly after any such change.
+Powerwave controllers go back to flashing when Steam or the kernel sends them
+commands, such as when Home is pressed or another controller joins. They reply to
+each command, so this listens for replies and then sends the lights again.
 """
 import glob
 import os
-import select
 import time
 
 HID_ID = "0005:0000057E:00002009"
-SETTLE = 3     # seconds to wait after any controller joins or leaves
-INTERVAL = 2   # seconds between checks
+QUIET = 1.0    # seconds without other commands before sending the lights
+POLL = 0.25    # seconds between reads; the kernel buffers about 0.5s of reports
+SCAN = 1.0     # seconds between checks for new controllers
 NEUTRAL_RUMBLE = bytes.fromhex("0001404000014040")
 SET_LIGHTS = 0x30
 
@@ -21,8 +21,9 @@ def packet(counter, pattern):
     return bytes([0x01, counter & 15]) + NEUTRAL_RUMBLE + bytes([SET_LIGHTS, pattern])
 
 
-def acknowledged(report):
-    return len(report) > 14 and report[0] == 0x21 and report[13] & 0x80 and report[14] == SET_LIGHTS
+def replied_to(report):
+    """Return the command this report replies to, or None for ordinary input."""
+    return report[14] if len(report) > 14 and report[0] == 0x21 else None
 
 
 def controllers(sysfs="/sys"):
@@ -47,55 +48,87 @@ def controllers(sysfs="/sys"):
     return found
 
 
-def set_lights(node, pattern):
-    fd = os.open(node, os.O_RDWR | os.O_NONBLOCK)
-    try:
-        for counter in range(4):
-            os.write(fd, packet(counter, pattern))
-            end = time.monotonic() + 0.6
-            while time.monotonic() < end:
-                if select.select([fd], [], [], 0.1)[0] and acknowledged(os.read(fd, 512)):
-                    return True
-    finally:
-        os.close(fd)
-    return False
-
-
 def joysticks(sysfs="/sys"):
     """Return every connected joystick, including Steam's virtual ones."""
     # The real path has a unique input number; js numbers get reused.
     return {os.path.realpath(p) for p in glob.glob(sysfs + "/class/input/js*")}
 
 
-class Tracker:
-    """Works out which controllers need their lights sent."""
+class Controller:
+    def __init__(self, name, node, pattern, now):
+        self.name, self.pattern = name, pattern
+        self.fd = os.open(node, os.O_RDWR | os.O_NONBLOCK)
+        self.counter = 0
+        self.stale_since = now  # None once the lights are right
+        self.waiting = False    # sent the lights, no reply yet
+        self.reasons = {"connected"}
 
-    def __init__(self):
-        self.connected, self.changed, self.done = None, 0, {}
+    def close(self):
+        os.close(self.fd)
 
-    def due(self, now, current, others):
-        connected = set(current) | others
-        if connected != self.connected:
-            self.connected, self.changed, self.done = connected, now, {}
-        if now - self.changed < SETTLE:
-            return {}
-        return {d: v for d, v in current.items() if self.done.get(d) != v[1]}
+    def stale(self, now, reason):
+        self.stale_since, self.waiting = now, False
+        self.reasons.add(reason)
+
+    def read(self):
+        """Return the commands replied to since the last read."""
+        replies = []
+        while True:
+            try:
+                command = replied_to(os.read(self.fd, 512))
+            except BlockingIOError:
+                return replies
+            if command is not None:
+                replies.append(command)
+
+    def step(self, now):
+        for command in self.read():
+            if self.waiting and command == SET_LIGHTS:
+                self.waiting, self.stale_since = False, None
+                print(f"{self.name}: lights {self.pattern:04b} set after: "
+                      + ", ".join(sorted(self.reasons)), flush=True)
+                self.reasons.clear()
+            else:
+                self.stale(now, f"command {command:#04x}")
+        if self.stale_since is not None and now - self.stale_since >= QUIET:
+            os.write(self.fd, packet(self.counter, self.pattern))
+            self.counter += 1
+            # No reply by the next QUIET period means send it again.
+            self.waiting, self.stale_since = True, now
+
+
+def rescan(known, now, joined_or_left):
+    found = controllers()
+    for name in set(known) - set(found):
+        known.pop(name).close()
+    for name, (node, pattern) in found.items():
+        if name not in known:
+            try:
+                known[name] = Controller(name, node, pattern, now)
+            except OSError as e:
+                print(f"{name}: {e}", flush=True)
+            continue
+        if known[name].pattern != pattern:
+            known[name].pattern = pattern
+            known[name].stale(now, "player changed")
+        if joined_or_left:
+            known[name].stale(now, "controller joined or left")
 
 
 def main():
-    tracker = Tracker()
+    known, others, next_scan = {}, None, 0
     while True:
-        due = tracker.due(time.monotonic(), controllers(), joysticks())
-        for device, (node, pattern) in due.items():
+        now = time.monotonic()
+        if now >= next_scan:
+            current = joysticks()
+            rescan(known, now, current != others)
+            others, next_scan = current, now + SCAN
+        for name, controller in list(known.items()):
             try:
-                ok = set_lights(node, pattern)
-            except OSError as e:
-                print(f"{device}: {e}", flush=True)
-                continue
-            if ok:
-                tracker.done[device] = pattern
-            print(f"{device}: lights {pattern:04b} {'set' if ok else 'not acknowledged'}", flush=True)
-        time.sleep(INTERVAL)
+                controller.step(now)
+            except OSError:  # disconnected
+                known.pop(name).close()
+        time.sleep(POLL)
 
 
 if __name__ == "__main__":

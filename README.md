@@ -10,7 +10,7 @@ It fixes two problems:
   pairs, then disconnects. The Bluetooth log says
   `sdp_extract_seqtype: Unknown sequence type, aborting`.
 - **The lights keep searching** after the controller has connected, or start again
-  when another controller joins.
+  when you press Home or another controller joins.
 
 This is an unofficial project, not affiliated with Powerwave, Nintendo or Valve.
 
@@ -66,14 +66,9 @@ BlueZ rejects it and never learns that the device is a gamepad. `pair.py` reads 
 record from the controller, saves it in BlueZ's cache, then pairs and connects.
 Controllers that reply correctly are left alone.
 
-**Lights.** The kernel's `hid-nintendo` driver sets the player lights during
-connection, but the controllers don't act on it. The same command works a few seconds
-later, so `player_lights.py` sends it again whenever any controller joins or leaves.
-
-## Good to know
-
-- Rumble when you press a trigger comes from Steam's default controller layouts,
-  which enable haptics on the triggers. You can change it in the controller settings.
+**Lights.** These controllers go back to flashing when Steam or the kernel sends them
+commands. They reply to every command, so `player_lights.py` listens for replies and
+sends the lights again once things have been quiet for a second.
 
 ## Tests
 
