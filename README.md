@@ -58,6 +58,12 @@ python3 ~/.local/share/powerwave-controllers/controller_test.py
 This is a live checklist of every button and stick direction. Steam also receives
 your presses while it runs.
 
+## Stop the triggers buzzing
+
+Steam sends these controllers a short rumble each time you press or release L2 or R2.
+To stop it, open Settings > Controller on the Deck, go to the controller's settings and
+turn off **Steam haptics**. Leave Rumble on, so games can still use it.
+
 ## How it works
 
 **Pairing.** Bluetooth devices describe their services over SDP. The reply should be
